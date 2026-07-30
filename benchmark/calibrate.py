@@ -34,12 +34,10 @@ def main():
     args = parser.parse_args()
 
     if not config.api_key_present():
-        print("ANTHROPIC_API_KEY is not set — cannot run the gate.")
+        print(f"API key for provider={config.PROVIDER!r} is not set — cannot run the gate.")
         return 1
 
-    import anthropic
-
-    client = anthropic.Anthropic()
+    client = config.make_client()
     budgets = config.BUDGETS
     by_budget = {}
 

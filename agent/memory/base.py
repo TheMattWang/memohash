@@ -59,10 +59,11 @@ def assert_no_key_leak(system, messages, keys=()) -> None:
 class TokenCounter:
     """Counts tokens for a built context.
 
-    Uses the Anthropic count_tokens endpoint, because the x-axis is the entire
-    experiment and an estimate would put a made-up number on it. The offline
-    fallback exists for unit tests and for the knob-calibration search; anything it
-    touches is stamped `approximate: True` so it can never silently end up plotted.
+    Uses the real provider's count_tokens endpoint (Anthropic or Gemini), because
+    the x-axis is the entire experiment and an estimate would put a made-up number
+    on it. The offline fallback exists for unit tests and for the knob-calibration
+    search; anything it touches is stamped `approximate: True` so it can never
+    silently end up plotted.
     """
 
     def __init__(self, model: str, client=None, allow_approximate: bool = False):
@@ -73,21 +74,63 @@ class TokenCounter:
 
     def _get_client(self):
         if self._client is None:
-            import anthropic
+            from .. import config
 
-            self._client = anthropic.Anthropic()
+            self._client = config.make_client()
         return self._client
 
     def count(self, system, messages, tools=None) -> int:
         if self.allow_approximate:
             self.approximate = True
             return approximate_tokens(system, messages)
+        from .. import config
+
+        if config.PROVIDER == "gemini":
+            return self._count_gemini(system, messages, tools)
+        return self._count_anthropic(system, messages, tools)
+
+    def _count_anthropic(self, system, messages, tools=None) -> int:
         kwargs = {"model": self.model, "messages": messages}
         if system:
             kwargs["system"] = system
         if tools:
             kwargs["tools"] = tools
         return self._get_client().messages.count_tokens(**kwargs).input_tokens
+
+    def _count_gemini(self, system, messages, tools=None) -> int:
+        """count_tokens on the Gemini Developer API (free tier / AI Studio key)
+        rejects `system_instruction` and `tools` in its config outright — that
+        combination is Enterprise-only. generate_content has no such restriction
+        (confirmed live), so the two calls would otherwise see different amounts of
+        text and disagree on cost. Folding system + tool-schema text into a leading
+        content block keeps count_tokens measuring the same text generate_content
+        actually sends, without needing the config fields it won't accept.
+        """
+        from google.genai import types
+
+        preamble = []
+        if system:
+            preamble.append(system)
+        if tools:
+            import json
+
+            from ..loop import _to_gemini_schema
+
+            preamble.append(json.dumps([
+                {"name": t["name"], "description": t["description"],
+                 "parameters": _to_gemini_schema(t["input_schema"])}
+                for t in tools
+            ]))
+
+        contents = []
+        if preamble:
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text="\n".join(preamble))]))
+        contents.extend(
+            types.Content(role="model" if m["role"] == "assistant" else "user",
+                          parts=[types.Part.from_text(text=m["content"])])
+            for m in messages
+        )
+        return self._get_client().models.count_tokens(model=self.model, contents=contents).total_tokens
 
     def count_texts(self, texts) -> int:
         """Token count for a bag of plain strings (used for relevant_tokens)."""

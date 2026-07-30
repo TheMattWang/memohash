@@ -10,17 +10,32 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# The agent under test. Haiku 4.5 is deliberate: the benchmark needs many runs
-# across many configs, and the model's job is to be a consistent instrument, not
-# a smart one. Swapping this means re-running benchmark/calibrate.py — a
-# different model is a different instrument.
-MODEL = "claude-haiku-4-5"
+# Which SDK/provider backs the agent under test. "anthropic" needs
+# ANTHROPIC_API_KEY (billed, no persistent free tier). "gemini" needs
+# GEMINI_API_KEY and currently resolves to a Gemma model, because this
+# project's Google Cloud project has zero free-tier quota on Gemini-branded
+# models (confirmed via a live 429 with limit:0) but working free quota on
+# Gemma. Swapping PROVIDER means re-running benchmark/calibrate.py — a
+# different model is a different instrument, full stop.
+PROVIDER = os.environ.get("LLM_PROVIDER", "anthropic")
+
+# The agent under test. The benchmark needs many runs across many configs, and
+# the model's job is to be a consistent instrument, not a smart one.
+_MODELS = {
+    "anthropic": "claude-haiku-4-5",
+    "gemini": "gemma-4-26b-a4b-it",
+}
+MODEL = _MODELS[PROVIDER]
 
 # Thinking stays off. Adaptive thinking would let the model compensate for
 # context degradation, confounding the thing being measured. (Haiku 4.5 has no
 # `effort` parameter and no adaptive thinking, so "off" is simply the default —
-# we just never pass a `thinking` block.)
-MAX_TOKENS = 1024
+# we just never pass a `thinking` block.) Gemma has no separate thinking channel
+# either, but it reasons out loud in plain text before answering — that eats the
+# same output budget as the answer itself, so it needs more room or it truncates
+# before ever reaching the tool call (confirmed live: 1024 cut Gemma off
+# mid-reasoning with zero tool calls — a budget artifact, not a capability result).
+MAX_TOKENS = {"anthropic": 1024, "gemini": 4096}[PROVIDER]
 MAX_LOOP_ITERATIONS = 4
 
 # Target context sizes at query time, in tokens. Each condition binary-searches
@@ -66,5 +81,24 @@ RESULTS_DIR = "results"
 PLOTS_DIR = "plots"
 
 
+_API_KEY_ENV = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+}
+
+
 def api_key_present() -> bool:
-    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+    return bool(os.environ.get(_API_KEY_ENV[PROVIDER]))
+
+
+def make_client():
+    """One client constructor per provider, so callers never branch on PROVIDER."""
+    if PROVIDER == "anthropic":
+        import anthropic
+
+        return anthropic.Anthropic()
+    if PROVIDER == "gemini":
+        from google import genai
+
+        return genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+    raise ValueError(f"unknown PROVIDER: {PROVIDER!r}")

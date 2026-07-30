@@ -103,8 +103,6 @@ def sweep(quick=False, out_dir=None):
     Both axes are needed. Budget alone would leave density a monotone relabeling of
     size; M is what varies answer-relevant tokens at a fixed context size.
     """
-    import anthropic
-
     budgets = config.QUICK_BUDGETS if quick else config.BUDGETS
     m_values = config.QUICK_M_VALUES if quick else config.M_VALUES
     reps = config.QUICK_REPS if quick else config.REPS
@@ -118,7 +116,7 @@ def sweep(quick=False, out_dir=None):
         print("NOTE: reps < 2, so no confidence intervals. Cannot distinguish "
               "collapse from noise — treat these numbers as indicative only.")
 
-    client = anthropic.Anthropic()
+    client = config.make_client()
     rows = []
     total = len(config.CONDITIONS) * len(config.REGIMES) * len(budgets) * len(m_values) * reps
     done = 0
@@ -484,8 +482,9 @@ def main():
             rows = json.load(fh)["rows"]
     else:
         if not config.api_key_present():
-            print("ANTHROPIC_API_KEY is not set. Copy .env.example to .env and add "
-                  "your key, or pass --load to analyse an existing results file.")
+            print(f"API key for provider={config.PROVIDER!r} is not set. Copy "
+                  ".env.example to .env and add your key, or pass --load to analyse "
+                  "an existing results file.")
             return 1
         _path, rows = sweep(quick=args.quick)
         if not rows:

@@ -2,13 +2,43 @@
 
 Deliberately thin. The loop is an instrument, not the subject of the experiment — it
 exists to get one query answered through a given memory backend and to hand back
-enough transcript to score both metrics from the same run.
+enough transcript to score both metrics from the same run, regardless of which
+provider's SDK is actually placing the call.
 """
-
-import anthropic
 
 from . import config
 from .tools import TOOLS, system_prompt
+
+
+def _to_gemini_schema(schema: dict) -> dict:
+    """Anthropic-shaped JSON Schema -> Gemini's OpenAPI-subset Schema.
+
+    Gemini wants uppercase type strings and doesn't understand `strict` /
+    `additionalProperties` — those are dropped rather than translated, since
+    Gemini has no equivalent knob.
+    """
+    out = {"type": schema["type"].upper()}
+    if "description" in schema:
+        out["description"] = schema["description"]
+    if "properties" in schema:
+        out["properties"] = {k: _to_gemini_schema(v) for k, v in schema["properties"].items()}
+    if "required" in schema:
+        out["required"] = schema["required"]
+    return out
+
+
+def _gemini_tools():
+    from google.genai import types
+
+    decls = [
+        types.FunctionDeclaration(
+            name=t["name"],
+            description=t["description"],
+            parameters=_to_gemini_schema(t["input_schema"]),
+        )
+        for t in TOOLS
+    ]
+    return [types.Tool(function_declarations=decls)]
 
 
 class RunResult:
@@ -38,7 +68,19 @@ class RunResult:
 
 
 def run(backend, client=None, model: str = None, max_tokens: int = None) -> RunResult:
-    """Run one query through `backend` and collect the transcript."""
+    """Run one query through `backend` and collect the transcript.
+
+    Dispatches on config.PROVIDER — everything downstream (metrics, runner, tests)
+    only ever sees a RunResult, never a provider-specific response shape.
+    """
+    if config.PROVIDER == "gemini":
+        return _run_gemini(backend, client=client, model=model, max_tokens=max_tokens)
+    return _run_anthropic(backend, client=client, model=model, max_tokens=max_tokens)
+
+
+def _run_anthropic(backend, client=None, model: str = None, max_tokens: int = None) -> RunResult:
+    import anthropic
+
     client = client or anthropic.Anthropic()
     model = model or config.MODEL
     max_tokens = max_tokens or config.MAX_TOKENS
@@ -99,5 +141,89 @@ def run(backend, client=None, model: str = None, max_tokens: int = None) -> RunR
                 for b in tool_uses
             ],
         })
+
+    return result
+
+
+def _run_gemini(backend, client=None, model: str = None, max_tokens: int = None) -> RunResult:
+    """Gemini/Gemma path. Same RunResult contract as _run_anthropic.
+
+    Backends build Anthropic-shaped `messages` (role user/assistant, plain string
+    content — no tool_use blocks; those only ever get appended by the loop itself).
+    Translating that into Gemini's `Content(role=, parts=)` shape is therefore just a
+    role rename plus string->Part wrapping; the harder translation is the multi-turn
+    function-call/function-response exchange, which has no Anthropic equivalent to
+    reuse.
+    """
+    from google.genai import types
+
+    result = RunResult()
+    system = system_prompt(backend.item.attribute)
+    messages = list(backend.build_context(system, backend.item.query))
+
+    # Measured before the first call, on exactly the context the model will see.
+    result.stats = backend.stats(tools=TOOLS)
+
+    client = client or config.make_client()
+    model = model or config.MODEL
+    max_tokens = max_tokens or config.MAX_TOKENS
+    gemini_tools = _gemini_tools()
+
+    contents = [
+        types.Content(role="model" if m["role"] == "assistant" else "user",
+                      parts=[types.Part.from_text(text=m["content"])])
+        for m in messages
+    ]
+
+    for _ in range(config.MAX_LOOP_ITERATIONS):
+        result.iterations += 1
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system,
+                    tools=gemini_tools,
+                    max_output_tokens=max_tokens,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - surfaced on result.error, not raised
+            result.error = f"{type(exc).__name__}: {exc}"
+            return result
+
+        candidate = response.candidates[0] if response.candidates else None
+        if candidate is None:
+            result.error = "no_candidate"
+            return result
+
+        result.stop_reason = str(candidate.finish_reason)
+        usage = getattr(response, "usage_metadata", None)
+        if usage:
+            result.usage["input_tokens"] += usage.prompt_token_count or 0
+            result.usage["output_tokens"] += usage.candidates_token_count or 0
+
+        parts = candidate.content.parts if candidate.content else []
+        function_calls = [p for p in parts if getattr(p, "function_call", None)]
+        for p in parts:
+            if getattr(p, "text", None):
+                result.text_blocks.append(p.text)
+        for p in function_calls:
+            result.tool_calls.append({"name": p.function_call.name, "input": dict(p.function_call.args)})
+
+        if not function_calls:
+            return result
+
+        # Echo the model's turn, then one function_response per call — Gemini's
+        # analogue of Anthropic's assistant-turn-then-tool_result-turn pairing.
+        contents.append(types.Content(role="model", parts=parts))
+        contents.append(types.Content(
+            role="user",
+            parts=[
+                types.Part.from_function_response(
+                    name=p.function_call.name, response={"result": "recorded"}
+                )
+                for p in function_calls
+            ],
+        ))
 
     return result
