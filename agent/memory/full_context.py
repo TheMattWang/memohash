@@ -73,24 +73,12 @@ class FullContextBackend(MemoryBackend):
 
     def _assemble(self, system_prompt, task_prompt):
         rng = random.Random(self.item.seed)
-        messages = []
-
-        # The facts arrive as ordinary conversation, not as a retrieved block.
-        stated = "  ".join(p.text for p in self.item.targets)
-        messages.append({
-            "role": "user",
-            "content": f"Some context on current projects. {stated}",
-        })
-        messages.append({
-            "role": "assistant",
-            "content": "Got it — noted.",
-        })
-        self.injected_targets = list(self.item.targets)
 
         # Then the conversation carries on for `knob` turns. In the twin regime the
         # chatter carries same-attribute facts about other projects, so the dilution
         # is high-similarity rather than merely long.
         twins = list(self.distractor_pool())
+        filler = []
         for i in range(self.knob):
             user, assistant = CHATTER[i % len(CHATTER)]
             if self.regime == "twin" and twins:
@@ -99,8 +87,26 @@ class FullContextBackend(MemoryBackend):
             elif self.regime == "filler" and twins:
                 extra = twins[i % len(twins)]
                 assistant = f"{assistant} Unrelated, but noting: {extra.text}"
-            messages.append({"role": "user", "content": f"({i + 1}) {user}"})
-            messages.append({"role": "assistant", "content": assistant})
+            filler.append({"role": "user", "content": f"({i + 1}) {user}"})
+            filler.append({"role": "assistant", "content": assistant})
+
+        # The facts arrive as ordinary conversation, not as a retrieved block — and
+        # WHERE they land among the filler is randomized, not pinned first. Pinning
+        # them first bakes in a primacy advantage: the "lost in the middle" effect
+        # is a U-shape — recall near the start or end of context stays strong even
+        # at long lengths, and it's facts buried in the middle that actually degrade.
+        # Always-first would test the easy, protected position rather than the thing
+        # this benchmark (and the NIAH calibration gate specifically) needs to
+        # measure. RetrievalBackend already avoids this same mistake for the same
+        # reason — see its docstring.
+        stated = "  ".join(p.text for p in self.item.targets)
+        target_turns = [
+            {"role": "user", "content": f"Some context on current projects. {stated}"},
+            {"role": "assistant", "content": "Got it — noted."},
+        ]
+        insert_at = rng.randint(0, self.knob)  # in filler-turn units, 0..knob inclusive
+        messages = filler[: insert_at * 2] + target_turns + filler[insert_at * 2 :]
+        self.injected_targets = list(self.item.targets)
         self.distinct_entries = len(self.item.targets) + min(self.knob, len(twins))
 
         # Turns recorded by the ReAct loop are appended verbatim — naive
@@ -110,5 +116,4 @@ class FullContextBackend(MemoryBackend):
                 messages.append({"role": "user", "content": str(turn["observation"])})
 
         messages.append({"role": "user", "content": task_prompt})
-        rng.random()  # keep the rng touched so seed changes are visible in traces
         return messages
