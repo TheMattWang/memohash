@@ -134,33 +134,43 @@ class TokenCounter:
         )
         return self._get_client().models.count_tokens(model=self.model, contents=contents).total_tokens
 
-    def _count_openai_compat(self, system, messages) -> int:
+    def _count_openai_compat(self, system, messages, retries: int = 3) -> int:
         """vLLM's `/tokenize` endpoint (a vLLM extension, not part of the OpenAI
         spec) gives a real count without spending a generation call. It lives at
         the server root, not under /v1 — the client's base_url has /v1, so it's
-        stripped. If a given server doesn't expose it (different stack, older
-        vLLM), fall back loudly to the approximate estimator rather than silently
-        mislabeling a guess as real.
+        stripped. The retry here is for genuine transient network issues over a
+        free Cloudflare quick tunnel — not a substitute for correctness (a real bug
+        here once masqueraded as "flakiness" because retrying an identically-broken
+        request just fails the same way every time; see `count_texts`, which passes
+        `system=None`). If it still fails after retrying, fall back loudly to the
+        approximate estimator rather than silently mislabeling a guess as real.
         """
+        import time
+
         import requests
 
         base = str(self._get_client().base_url).rstrip("/")
         if base.endswith("/v1"):
             base = base[: -len("/v1")]
-        chat_messages = [{"role": "system", "content": system}] + [
+        chat_messages = ([{"role": "system", "content": system}] if system else []) + [
             {"role": m["role"], "content": m["content"]} for m in messages
         ]
-        try:
-            resp = requests.post(
-                f"{base}/tokenize", json={"model": self.model, "messages": chat_messages}, timeout=30,
-            )
-            resp.raise_for_status()
-            return resp.json()["count"]
-        except Exception as exc:  # noqa: BLE001 - degrade to approximate, don't crash the run
-            print(f"  WARNING: /tokenize failed ({exc}) — falling back to the approximate "
-                  "estimator for this count. Check the server exposes /tokenize.")
-            self.approximate = True
-            return approximate_tokens(system, messages)
+        last_exc = None
+        for attempt in range(retries):
+            try:
+                resp = requests.post(
+                    f"{base}/tokenize", json={"model": self.model, "messages": chat_messages}, timeout=30,
+                )
+                resp.raise_for_status()
+                return resp.json()["count"]
+            except Exception as exc:  # noqa: BLE001 - retry, then degrade rather than crash the run
+                last_exc = exc
+                if attempt < retries - 1:
+                    time.sleep(1.5 * (attempt + 1))
+        print(f"  WARNING: /tokenize failed after {retries} attempts ({last_exc}) — falling "
+              "back to the approximate estimator for this count.")
+        self.approximate = True
+        return approximate_tokens(system, messages)
 
     def count_texts(self, texts) -> int:
         """Token count for a bag of plain strings (used for relevant_tokens)."""
