@@ -14,8 +14,8 @@ import random
 from .base import MemoryBackend
 
 # Turns are deliberately paragraph-length rather than one-liners. Real conversation
-# turns are, and it keeps the message array a sane size — at the 32k budget, one-line
-# turns would need ~950 messages to fill the window.
+# turns are, and it keeps the message array a sane size — at the 30k budget, one-line
+# turns would need ~900 messages to fill the window.
 CHATTER = [
     ("How's the migration tracking against the original estimate?",
      "Roughly on schedule. The data-layer work landed early, which bought back the time "

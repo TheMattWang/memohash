@@ -203,7 +203,7 @@ def fit_comparison(rows, metric="recall"):
     This is the actual test of H1 — the plots are its visual.
 
     **Both predictors are log-transformed, and that symmetry is load-bearing.** Size
-    spans 1k-32k and density spans ~3 orders of magnitude, so a linear fit against
+    spans 1k-30k and density spans ~3 orders of magnitude, so a linear fit against
     density and a log fit against size is not a fair contest — it handicaps density
     badly enough to invert the verdict. (Verified: on a synthetic world where accuracy
     was a function of density alone, the asymmetric version confidently reported that

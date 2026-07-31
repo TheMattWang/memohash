@@ -57,7 +57,7 @@ both wastes retrieval slots *and* multiplies its chances of being drawn, and tho
 effects very nearly cancel, so the deduplication signal was pure noise. Every backend
 now guarantees all M targets are present.
 
-**2. The two predictors must be compared symmetrically.** Context size spans 1k–32k and
+**2. The two predictors must be compared symmetrically.** Context size spans 1k–30k and
 density spans three orders of magnitude. Fitting accuracy against `log10(size)` but
 against *raw* density handicaps density badly enough to invert the verdict — on a
 synthetic world where accuracy was a function of density alone, the asymmetric version

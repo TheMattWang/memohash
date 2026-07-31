@@ -54,7 +54,13 @@ MAX_LOOP_ITERATIONS = 4
 # each budget, so all conditions cover overlapping ranges on the x-axis. Without
 # this, sweeping N and K independently would leave the conditions on disjoint
 # ranges and no curve comparison would be possible.
-BUDGETS = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000]
+# Top budget is 30_000, not 32_000: confirmed live that Qwen2.5-7B-Instruct-AWQ's
+# native max_position_embeddings is 32768 (RoPE — going past it without extrapolation
+# risks NaN output, not just an error, so it's a hard ceiling, not a config knob to
+# push). 32_000 was too close to that ceiling once output tokens and knob-calibration
+# overshoot are added — a 32000-token target landed as high as 32781 on its own,
+# already past 32768. 30_000 leaves real margin.
+BUDGETS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000]
 QUICK_BUDGETS = [1_000, 4_000, 16_000]
 
 # Seeded repetitions per config. One run per point cannot distinguish "collapsed"
