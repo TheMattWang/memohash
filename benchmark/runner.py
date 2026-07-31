@@ -97,11 +97,15 @@ def run_config(condition, regime, budget, seed, client, counter_client, m):
     return row
 
 
-def sweep(quick=False, out_dir=None):
+def sweep(quick=False, out_dir=None, parallel=1):
     """Two-axis sweep: context budget x M (facts the query needs).
 
     Both axes are needed. Budget alone would leave density a monotone relabeling of
     size; M is what varies answer-relevant tokens at a fixed context size.
+
+    `parallel` > 1 fires requests concurrently via a thread pool — safe to raise for
+    a self-hosted server (vLLM batches concurrent requests well), best left at 1 for
+    rate-limited hosted APIs where concurrency just trades one throttle for another.
     """
     budgets = config.QUICK_BUDGETS if quick else config.BUDGETS
     m_values = config.QUICK_M_VALUES if quick else config.M_VALUES
@@ -117,27 +121,47 @@ def sweep(quick=False, out_dir=None):
               "collapse from noise — treat these numbers as indicative only.")
 
     client = config.make_client()
+    jobs = [
+        (condition, regime, budget, m, rep)
+        for condition in config.CONDITIONS
+        for regime in config.REGIMES
+        for budget in budgets
+        for m in m_values
+        for rep in range(reps)
+    ]
+    total = len(jobs)
+
+    def _run(condition, regime, budget, m, rep):
+        seed = 1_000_000 + 1000 * budget + 97 * m + 17 * rep
+        return run_config(condition, regime, budget, seed, client, client, m)
+
+    def _log(done, condition, regime, budget, m, row):
+        flag = f" ERROR={row['error']}" if row.get("error") else ""
+        print(
+            f"[{done}/{total}] {condition:<14} {regime:<6} "
+            f"budget={budget:<6} M={m} tok={row.get('total_tokens')} "
+            f"dens={row.get('density', 0):.4f} "
+            f"recall={row.get('recall', 0):.2f} "
+            f"act={row.get('actionability', 0):.2f}{flag}"
+        )
+
     rows = []
-    total = len(config.CONDITIONS) * len(config.REGIMES) * len(budgets) * len(m_values) * reps
-    done = 0
-    for condition in config.CONDITIONS:
-        for regime in config.REGIMES:
-            for budget in budgets:
-                for m in m_values:
-                    for rep in range(reps):
-                        seed = 1_000_000 + 1000 * budget + 97 * m + 17 * rep
-                        row = run_config(condition, regime, budget, seed, client, client, m)
-                        rows.append(row)
-                        done += 1
-                        flag = f" ERROR={row['error']}" if row.get("error") else ""
-                        print(
-                            f"[{done}/{total}] {condition:<14} {regime:<6} "
-                            f"budget={budget:<6} M={m} tok={row.get('total_tokens')} "
-                            f"dens={row.get('density', 0):.4f} "
-                            f"recall={row.get('recall', 0):.2f} "
-                            f"act={row.get('actionability', 0):.2f}{flag}"
-                        )
-                        time.sleep(0.1)
+    if parallel > 1:
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+            futures = {pool.submit(_run, *job): job for job in jobs}
+            for done, fut in enumerate(concurrent.futures.as_completed(futures), 1):
+                condition, regime, budget, m, _rep = futures[fut]
+                row = fut.result()
+                rows.append(row)
+                _log(done, condition, regime, budget, m, row)
+    else:
+        for done, job in enumerate(jobs, 1):
+            row = _run(*job)
+            rows.append(row)
+            _log(done, job[0], job[1], job[2], job[3], row)
+            time.sleep(0.1)
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     path = os.path.join(out_dir, f"sweep-{stamp}.json")
@@ -475,6 +499,10 @@ def main():
     parser.add_argument("--quick", action="store_true",
                         help="1 rep, 3 budgets — validates the pipeline, not a result")
     parser.add_argument("--load", help="skip the sweep and analyse an existing results JSON")
+    parser.add_argument("--parallel", type=int, default=1,
+                        help="concurrent requests. Safe to raise for a self-hosted "
+                        "server (vLLM batches concurrent requests well) — leave at 1 "
+                        "for rate-limited hosted APIs (Anthropic/Gemini).")
     args = parser.parse_args()
 
     if args.load:
@@ -486,7 +514,7 @@ def main():
                   ".env.example to .env and add your key, or pass --load to analyse "
                   "an existing results file.")
             return 1
-        _path, rows = sweep(quick=args.quick)
+        _path, rows = sweep(quick=args.quick, parallel=args.parallel)
         if not rows:
             print("no rows produced")
             return 1

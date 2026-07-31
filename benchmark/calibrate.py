@@ -12,6 +12,7 @@ It is exactly right as a control.
 """
 
 import argparse
+import concurrent.futures
 import os
 import sys
 
@@ -31,6 +32,11 @@ def main():
     parser.add_argument("--reps", type=int, default=config.REPS)
     parser.add_argument("--regime", default="twin",
                         help="twin dilution degrades faster, so it's the sharper gate")
+    parser.add_argument("--parallel", type=int, default=1,
+                        help="concurrent requests. Safe to raise for a self-hosted "
+                        "server (vLLM batches concurrent requests well) — leave at 1 "
+                        "for rate-limited hosted APIs (Anthropic/Gemini), where "
+                        "concurrency just trades one kind of throttling for another.")
     args = parser.parse_args()
 
     if not config.api_key_present():
@@ -39,21 +45,40 @@ def main():
 
     client = config.make_client()
     budgets = config.BUDGETS
-    by_budget = {}
+    by_budget = {b: [] for b in budgets}
+    jobs = [(budget, rep) for budget in budgets for rep in range(args.reps)]
+
+    def _run(budget, rep):
+        return budget, runner.run_config(
+            "organic", args.regime, budget,
+            seed=90_000 + 1000 * budget + rep,
+            client=client, counter_client=client,
+            m=config.M_CALIBRATION,
+        )
 
     print(f"NIAH gate: condition=organic  m={config.M_CALIBRATION}  "
-          f"regime={args.regime}  reps={args.reps}")
+          f"regime={args.regime}  reps={args.reps}  parallel={args.parallel}")
+
+    if args.parallel > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel) as pool:
+            futures = [pool.submit(_run, b, r) for b, r in jobs]
+            for i, fut in enumerate(concurrent.futures.as_completed(futures), 1):
+                budget, row = fut.result()
+                by_budget[budget].append(row)
+                flag = f" ERROR={row['error']}" if row.get("error") else ""
+                print(f"  [{i}/{len(jobs)}] budget={budget:<6} "
+                      f"tok={row.get('total_tokens')} recall={row.get('recall')}{flag}")
+    else:
+        for i, (budget, rep) in enumerate(jobs, 1):
+            _, row = _run(budget, rep)
+            by_budget[budget].append(row)
+            flag = f" ERROR={row['error']}" if row.get("error") else ""
+            print(f"  [{i}/{len(jobs)}] budget={budget:<6} "
+                  f"tok={row.get('total_tokens')} recall={row.get('recall')}{flag}")
+
+    print()
     for budget in budgets:
-        rows = []
-        for rep in range(args.reps):
-            row = runner.run_config(
-                "organic", args.regime, budget,
-                seed=90_000 + 1000 * budget + rep,
-                client=client, counter_client=client,
-                m=config.M_CALIBRATION,
-            )
-            rows.append(row)
-        by_budget[budget] = rows
+        rows = by_budget[budget]
         summary = metrics.summarize([r for r in rows if r.get("error") is None], "recall")
         tokens = [r["total_tokens"] for r in rows if r.get("total_tokens")]
         mean_tokens = sum(tokens) / len(tokens) if tokens else 0
