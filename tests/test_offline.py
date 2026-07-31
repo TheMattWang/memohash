@@ -113,12 +113,25 @@ def _():
     assert [p.key for p in a.targets] != [p.key for p in c.targets]
 
 
-@check("an M-fact item records exactly M targets and names them all in the query")
+@check("an M-fact item records exactly M targets, named in the query by codename")
 def _():
     item = facts.make_item(seed=9, m=3, n_distractors=50)
     assert item.m == 3 and len(item.target_values()) == 3
+    assert len(item.aliases) == 3
+    for a in item.aliases:
+        assert a.value in item.query, f"codename {a.value} missing from query"
+
+
+@check("the query never contains the literal target entity string (NoLiMa indirection)")
+def _():
+    # If it did, the task would degrade back to pure substring search — the reason
+    # M=1 saturated at recall=1.0 regardless of budget in the first place.
+    item = facts.make_item(seed=9, m=3, n_distractors=50)
     for p in item.targets:
-        assert p.entity in item.query, f"{p.entity} missing from query"
+        assert p.entity not in item.query, (
+            f"{p.entity} appears literally in the query — defeats the codename "
+            "indirection layer that's supposed to enforce a two-hop lookup"
+        )
 
 
 @check("twin pool has headroom for a dedup'd retriever to fill the top budget")
@@ -185,6 +198,16 @@ def _():
             item, backend = _backend(cls, m=m, knob=40)
             assert len(backend.injected_targets) == item.m, (
                 f"{cls.__name__} landed {len(backend.injected_targets)}/{item.m} targets"
+            )
+
+
+@check("every backend lands every target's codename alias too")
+def _():
+    for cls in (FullContextBackend, RetrievalBackend, SpanRetrievalBackend):
+        for m in (1, 3, 8):
+            item, backend = _backend(cls, m=m, knob=40)
+            assert len(backend.injected_aliases) == item.m, (
+                f"{cls.__name__} landed {len(backend.injected_aliases)}/{item.m} aliases"
             )
 
 

@@ -208,6 +208,7 @@ class MemoryBackend:
         self.knob = knob
         self.turns = []
         self.injected_targets = []
+        self.injected_aliases = []
         self.dedup_removed = 0
         self.distinct_entries = 0
         self._last = (None, None)
@@ -228,7 +229,7 @@ class MemoryBackend:
         assert_no_key_leak(
             system_prompt,
             messages,
-            keys=[p.key for p in self.item.targets],
+            keys=[p.key for p in self.item.targets] + [p.key for p in self.item.aliases],
         )
         self._last = (system_prompt, messages)
         return messages
@@ -241,7 +242,9 @@ class MemoryBackend:
         if messages is None:
             raise RuntimeError("call build_context() before stats()")
         total = self.counter.count(system, messages, tools=tools)
-        relevant = self.counter.count_texts([p.text for p in self.injected_targets])
+        relevant = self.counter.count_texts(
+            [p.text for p in self.injected_targets] + [p.text for p in self.injected_aliases]
+        )
         return {
             "condition": self.condition,
             "regime": self.regime,

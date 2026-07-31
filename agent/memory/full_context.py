@@ -104,10 +104,37 @@ class FullContextBackend(MemoryBackend):
             {"role": "user", "content": f"Some context on current projects. {stated}"},
             {"role": "assistant", "content": "Got it — noted."},
         ]
-        insert_at = rng.randint(0, self.knob)  # in filler-turn units, 0..knob inclusive
-        messages = filler[: insert_at * 2] + target_turns + filler[insert_at * 2 :]
+
+        # The codename->entity link (see Item.aliases in facts.py) lands at its OWN
+        # independently randomized position, not next to the target statement. The
+        # query only gives the codename, so answering requires combining two
+        # separately-located facts rather than matching one literal string — plain
+        # position-randomized single-needle retrieval (M=1, no indirection) saturated
+        # at recall=1.0 regardless of budget; this is what's meant to actually cost
+        # something as the haystack grows.
+        alias_stated = "  ".join(p.text for p in self.item.aliases)
+        alias_turns = [
+            {"role": "user", "content": f"Some context on project codenames. {alias_stated}"},
+            {"role": "assistant", "content": "Got it — noted."},
+        ]
+
+        segments = sorted(
+            [(rng.randint(0, self.knob), target_turns), (rng.randint(0, self.knob), alias_turns)],
+            key=lambda s: s[0],
+        )
+        messages = []
+        cursor = 0
+        for pos, block in segments:
+            messages.extend(filler[cursor * 2: pos * 2])
+            messages.extend(block)
+            cursor = pos
+        messages.extend(filler[cursor * 2:])
+
         self.injected_targets = list(self.item.targets)
-        self.distinct_entries = len(self.item.targets) + min(self.knob, len(twins))
+        self.injected_aliases = list(self.item.aliases)
+        self.distinct_entries = (
+            len(self.item.targets) + len(self.item.aliases) + min(self.knob, len(twins))
+        )
 
         # Turns recorded by the ReAct loop are appended verbatim — naive
         # append-everything is the whole character of this backend.

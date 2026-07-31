@@ -67,6 +67,13 @@ class Item:
     """One benchmark item: M target propositions plus the query that needs all of them."""
 
     targets: tuple   # length M
+    aliases: tuple   # length M — codename->entity link facts, index-aligned with targets.
+                      # The query names targets by these codenames, never by the literal
+                      # entity string that appears in the value-bearing sentence. Pure
+                      # single-needle NIAH (M=1, no indirection) saturated at recall=1.0
+                      # against Qwen2.5-7B-Instruct-AWQ — per RULER/NoLiMa, exact
+                      # substring retrieval is near-solved for modern long-context
+                      # models, so this forces a real two-hop lookup instead.
     twins: tuple     # same attribute, different entities — high-similarity distractors
     filler: tuple    # other attributes — low-similarity distractors
     attribute: str
@@ -112,9 +119,21 @@ _LASTS = [
 ]
 _INITIALS = list("ABCDEFGHJKLMNPRSTVWZ")
 
+_CODEWORDS = [
+    "Nightjar", "Bellwether", "Tideline", "Foxglove", "Driftwood", "Halcyon",
+    "Palisade", "Thornbury", "Wavelet", "Grayling", "Cobalt", "Ashgrove",
+    "Marlin", "Vesper", "Coppice", "Windrow", "Sundew", "Ironwood",
+    "Loamfield", "Mistport", "Nettlebed", "Pinehollow", "Quickwater", "Reedmere",
+    "Stonebrook", "Timberline", "Underglow", "Violetcrest", "Whistledown", "Yewbranch",
+]
+
 
 def _entity(i: int) -> str:
     return f"{NOUNS[i % len(NOUNS)]}-{i // len(NOUNS) + 1:02d}"
+
+
+def _codename(i: int) -> str:
+    return f"{_CODEWORDS[i % len(_CODEWORDS)]}-{i // len(_CODEWORDS) + 1:02d}"
 
 
 def _region(i: int) -> str:
@@ -260,6 +279,11 @@ def make_item(seed: int, m: int = 3, n_distractors: int = 4_000,
     failure rather than an obvious miss. Deliberately not same-entity-different-value,
     which would read as a contradiction rather than a near neighbour.
 
+    Twin ordering is biased toward the target's own noun (`Meridian-09` vs
+    `Meridian-03`, not `Meridian-09` vs `Halberd-02`) — same key *shape*, different
+    exact key, the same surface-similarity lever RULER's multi-key NIAH uses. Backends
+    draw distractors in list order, so this puts the most confusable twins in front.
+
     `n_distractors` defaults high enough that the deduplicated twin pool alone exceeds
     the largest token budget in the sweep; otherwise Condition C would hit the end of
     the store before the top of the x-axis.
@@ -272,8 +296,15 @@ def make_item(seed: int, m: int = 3, n_distractors: int = 4_000,
     rng.shuffle(pool)
     target_idx, twin_idx = pool[:m], pool[m:]
 
+    target_nouns = {i % len(NOUNS) for i in target_idx}
+    twin_idx.sort(key=lambda i: (i % len(NOUNS) not in target_nouns, i))
+
     targets = tuple(_populate(store, attribute, target_idx, rng, max_duplicates))
     twins = tuple(_populate(store, attribute, twin_idx, rng, max_duplicates))
+    aliases = tuple(
+        make_proposition(t.entity, "codename", _codename(idx))
+        for t, idx in zip(targets, target_idx)
+    )
 
     others = [a for a in ATTRIBUTE_NAMES if a != attribute]
     filler = []
@@ -283,12 +314,17 @@ def make_item(seed: int, m: int = 3, n_distractors: int = 4_000,
         filler.extend(_populate(store, other, idx, rng, max_duplicates))
     filler = tuple(filler[:n_distractors])
 
-    names = [f"Project {p.entity}" for p in targets]
-    subject = names[0] if len(names) == 1 else ", ".join(names[:-1]) + f", and {names[-1]}"
-    query = f"What is the {attribute} for {subject}? Answer for every project named."
+    codenames = [f"'{a.value}'" for a in aliases]
+    subject = codenames[0] if len(codenames) == 1 else ", ".join(codenames[:-1]) + f", and {codenames[-1]}"
+    query = (
+        f"What is the {attribute} for the project(s) codenamed {subject}? Each codename "
+        "refers to exactly one project — find which project it names, then answer for "
+        "that project. Give an answer for every codename listed."
+    )
 
     return Item(
         targets=targets,
+        aliases=aliases,
         twins=twins,
         filler=filler,
         attribute=attribute,

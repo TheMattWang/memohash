@@ -1,10 +1,19 @@
 """Calibration gate — run this before trusting any sweep result.
 
-Condition A at M=1 is a needle-in-a-haystack task: state one fact, bury it under
-filler, then ask for it. The known result is that accuracy degrades as the haystack
-grows. If this harness cannot reproduce that, then any collapse the sweep shows is an
-artifact of the harness rather than a fact about the model, and the density result
-means nothing.
+Condition A at M=config.M_CALIBRATION is a needle-in-a-haystack task: state M facts
+(each behind a codename indirection, see benchmark/facts.py), bury them under filler,
+then ask for them by codename. The known result is that accuracy degrades as the
+haystack grows. If this harness cannot reproduce that, then any collapse the sweep
+shows is an artifact of the harness rather than a fact about the model, and the
+density result means nothing.
+
+M was 1 (pure single-needle exact-match) until it saturated at recall=1.0, zero
+variance, across every budget from 1000-16000 tokens against Qwen2.5-7B-Instruct-AWQ.
+Per RULER (NVIDIA): vanilla single-needle NIAH is near-solved for modern long-context
+models — multi-value/multi-query NIAH is what actually shows degradation, which is
+exactly what raising M does. The codename indirection (facts.py) additionally breaks
+literal query/needle string overlap (NoLiMa), so the task can't be solved by pure
+substring search regardless of M.
 
 This is the original "does the context cliff exist" idea, reclaimed. It was correctly
 rejected as a thesis — it replicates published work and points at nothing to build.

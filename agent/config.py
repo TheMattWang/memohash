@@ -81,7 +81,15 @@ QUICK_REPS = 1
 # once the tokens are in the window.
 M_VALUES = [1, 2, 4, 8]
 QUICK_M_VALUES = [1, 4]
-M_CALIBRATION = 1  # NIAH gate only
+
+# M=1 saturated at recall=1.0, zero variance, at every budget from 1000-16000 tokens
+# against Qwen2.5-7B-Instruct-AWQ — confirmed live, not a harness bug (traced the
+# whole pipeline: filler really sent, twins structurally distinct, errors correctly
+# excluded from scoring). Per RULER (NVIDIA): vanilla single-needle NIAH is
+# near-solved for modern long-context models; multi-value/multi-query NIAH is what
+# actually shows degradation. M=4 is the cheapest fix with the most literature
+# support — no new mechanism, just exercising the M-axis the harness already has.
+M_CALIBRATION = 4  # NIAH gate — was 1
 
 # Known threat to validity: M covaries with intrinsic task difficulty — eight facts is
 # harder than one regardless of density. Scoring is per-fact, which partly normalizes

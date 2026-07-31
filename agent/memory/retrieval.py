@@ -59,10 +59,13 @@ class RetrievalBackend(MemoryBackend):
         rng = random.Random(self.item.seed + 104_729)
 
         target_entries = [(p.text, p) for p in self.item.targets]
+        alias_entries = [(p.text, p) for p in self.item.aliases]
+        pinned = target_entries + alias_entries
         self.injected_targets = list(self.item.targets)
+        self.injected_aliases = list(self.item.aliases)
 
-        n_distractors = max(0, self.knob - len(target_entries))
-        entries = target_entries + self._distractor_entries()[:n_distractors]
+        n_distractors = max(0, self.knob - len(pinned))
+        entries = pinned + self._distractor_entries()[:n_distractors]
         # Targets are not parked at the top of the block — position within a retrieved
         # chunk is its own effect, and pinning them first would quietly bake in a
         # best-case primacy advantage that a real retriever wouldn't give you.
