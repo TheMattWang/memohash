@@ -39,7 +39,14 @@ MODEL = _MODELS[PROVIDER]
 # same output budget as the answer itself, so it needs more room or it truncates
 # before ever reaching the tool call (confirmed live: 1024 cut Gemma off
 # mid-reasoning with zero tool calls — a budget artifact, not a capability result).
-MAX_TOKENS = {"anthropic": 1024, "gemini": 4096, "openai_compat": 4096}[PROVIDER]
+# openai_compat (Qwen2.5, no visible-reasoning problem) doesn't need Gemma's
+# headroom — confirmed live it only ever used ~70-150 output tokens. 4096 was
+# needlessly generous and directly caused a real failure: the Colab server's
+# --max-model-len covers input+output combined, so at the 32k budget, input
+# alone (which can slightly overshoot the target — knob calibration lands
+# close-to-or-above, not strictly under) plus a 4096 output allowance blew
+# past the ceiling even though the model never needed anywhere near that much.
+MAX_TOKENS = {"anthropic": 1024, "gemini": 4096, "openai_compat": 1024}[PROVIDER]
 MAX_LOOP_ITERATIONS = 4
 
 # Target context sizes at query time, in tokens. Each condition binary-searches
