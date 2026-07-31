@@ -13,8 +13,10 @@ It is exactly right as a control.
 
 import argparse
 import concurrent.futures
+import json
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -86,6 +88,20 @@ def main():
         print(f"  budget={budget:<6} tokens~{mean_tokens:>7.0f}  "
               f"recall={summary['mean']}{ci}  n={summary['n']}")
 
+    all_rows = [row for rows in by_budget.values() for row in rows]
+
+    def _save(verdict: str, degradation=None):
+        os.makedirs(config.RESULTS_DIR, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(config.RESULTS_DIR, f"calibrate-{stamp}.json")
+        with open(path, "w") as fh:
+            json.dump({
+                "model": config.MODEL, "provider": config.PROVIDER, "regime": args.regime,
+                "reps": args.reps, "budgets": budgets, "min_degradation": MIN_DEGRADATION,
+                "degradation": degradation, "verdict": verdict, "rows": all_rows,
+            }, fh, indent=2)
+        print(f"\nwrote {path}  ({len(all_rows)} rows)")
+
     first = metrics.summarize(
         [r for r in by_budget[budgets[0]] if r.get("error") is None], "recall")
     last = metrics.summarize(
@@ -93,6 +109,7 @@ def main():
 
     if first["mean"] is None or last["mean"] is None:
         print("\nFAIL: not enough successful runs to evaluate the gate.")
+        _save("fail_insufficient_runs")
         return 1
 
     degradation = first["mean"] - last["mean"]
@@ -102,6 +119,7 @@ def main():
     if degradation >= MIN_DEGRADATION:
         print("PASS — the harness reproduces position/length degradation. "
               "Sweep results are interpretable.")
+        _save("pass", degradation)
         return 0
 
     print(
@@ -114,6 +132,7 @@ def main():
         "  3. The model is retrieving from the last turn regardless of length — check\n"
         "     that the target fact is stated early, not near the query.\n"
     )
+    _save("fail_no_degradation", degradation)
     return 1
 
 
