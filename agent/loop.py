@@ -27,6 +27,18 @@ def _to_gemini_schema(schema: dict) -> dict:
     return out
 
 
+def _openai_tools():
+    """Anthropic-shaped TOOLS -> OpenAI's function-calling envelope.
+
+    Unlike Gemini, no schema-shape translation is needed: OpenAI's `parameters`
+    field is standard JSON Schema — the same lowercase-type shape `input_schema`
+    already uses. Only the outer envelope differs.
+    """
+    return [{"type": "function", "function": {
+        "name": t["name"], "description": t["description"], "parameters": t["input_schema"],
+    }} for t in TOOLS]
+
+
 def _gemini_tools():
     from google.genai import types
 
@@ -75,6 +87,8 @@ def run(backend, client=None, model: str = None, max_tokens: int = None) -> RunR
     """
     if config.PROVIDER == "gemini":
         return _run_gemini(backend, client=client, model=model, max_tokens=max_tokens)
+    if config.PROVIDER == "openai_compat":
+        return _run_openai_compat(backend, client=client, model=model, max_tokens=max_tokens)
     return _run_anthropic(backend, client=client, model=model, max_tokens=max_tokens)
 
 
@@ -141,6 +155,72 @@ def _run_anthropic(backend, client=None, model: str = None, max_tokens: int = No
                 for b in tool_uses
             ],
         })
+
+    return result
+
+
+def _run_openai_compat(backend, client=None, model: str = None, max_tokens: int = None) -> RunResult:
+    """Any OpenAI-compatible /v1 server (vLLM behind a Colab tunnel today).
+
+    Backends already build Anthropic-shaped `messages` (role user/assistant, plain
+    string content) — that's already valid OpenAI chat-message shape too, no
+    translation needed beyond the tool envelope.
+    """
+    import json
+
+    result = RunResult()
+    system = system_prompt(backend.item.attribute)
+    messages = list(backend.build_context(system, backend.item.query))
+
+    # Measured before the first call, on exactly the context the model will see.
+    result.stats = backend.stats(tools=TOOLS)
+
+    client = client or config.make_client()
+    model = model or config.MODEL
+    max_tokens = max_tokens or config.MAX_TOKENS
+    tools = _openai_tools()
+
+    chat_messages = [{"role": "system", "content": system}] + [
+        {"role": m["role"], "content": m["content"]} for m in messages
+    ]
+
+    for _ in range(config.MAX_LOOP_ITERATIONS):
+        result.iterations += 1
+        try:
+            response = client.chat.completions.create(
+                model=model, messages=chat_messages, tools=tools, max_tokens=max_tokens,
+            )
+        except Exception as exc:  # noqa: BLE001 - surfaced on result.error, not raised
+            result.error = f"{type(exc).__name__}: {exc}"
+            return result
+
+        choice = response.choices[0]
+        result.stop_reason = choice.finish_reason
+        if response.usage:
+            result.usage["input_tokens"] += response.usage.prompt_tokens or 0
+            result.usage["output_tokens"] += response.usage.completion_tokens or 0
+
+        message = choice.message
+        if message.content:
+            result.text_blocks.append(message.content)
+        tool_calls = message.tool_calls or []
+        for tc in tool_calls:
+            result.tool_calls.append({"name": tc.function.name, "input": json.loads(tc.function.arguments)})
+
+        if not tool_calls:
+            return result
+
+        chat_messages.append({
+            "role": "assistant",
+            "content": message.content,
+            "tool_calls": [
+                {"id": tc.id, "type": "function",
+                 "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                for tc in tool_calls
+            ],
+        })
+        for tc in tool_calls:
+            chat_messages.append({"role": "tool", "tool_call_id": tc.id, "content": "recorded"})
 
     return result
 

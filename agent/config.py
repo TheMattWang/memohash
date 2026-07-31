@@ -21,9 +21,13 @@ PROVIDER = os.environ.get("LLM_PROVIDER", "anthropic")
 
 # The agent under test. The benchmark needs many runs across many configs, and
 # the model's job is to be a consistent instrument, not a smart one.
+# "openai_compat" targets any OpenAI-compatible /v1 server — a self-hosted vLLM
+# instance (e.g. behind a Colab tunnel) today, could be a local MLX-served endpoint
+# later. Model name isn't ours to hardcode since it's whatever got deployed.
 _MODELS = {
     "anthropic": "claude-haiku-4-5",
     "gemini": "gemma-4-26b-a4b-it",
+    "openai_compat": os.environ.get("OPENAI_COMPAT_MODEL", ""),
 }
 MODEL = _MODELS[PROVIDER]
 
@@ -35,7 +39,7 @@ MODEL = _MODELS[PROVIDER]
 # same output budget as the answer itself, so it needs more room or it truncates
 # before ever reaching the tool call (confirmed live: 1024 cut Gemma off
 # mid-reasoning with zero tool calls — a budget artifact, not a capability result).
-MAX_TOKENS = {"anthropic": 1024, "gemini": 4096}[PROVIDER]
+MAX_TOKENS = {"anthropic": 1024, "gemini": 4096, "openai_compat": 4096}[PROVIDER]
 MAX_LOOP_ITERATIONS = 4
 
 # Target context sizes at query time, in tokens. Each condition binary-searches
@@ -88,6 +92,11 @@ _API_KEY_ENV = {
 
 
 def api_key_present() -> bool:
+    """For openai_compat there's no real key (a self-hosted vLLM server doesn't
+    check one) — the actual precondition is having a base URL to point at.
+    """
+    if PROVIDER == "openai_compat":
+        return bool(os.environ.get("OPENAI_COMPAT_BASE_URL")) and bool(MODEL)
     return bool(os.environ.get(_API_KEY_ENV[PROVIDER]))
 
 
@@ -101,4 +110,11 @@ def make_client():
         from google import genai
 
         return genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+    if PROVIDER == "openai_compat":
+        from openai import OpenAI
+
+        return OpenAI(
+            base_url=os.environ.get("OPENAI_COMPAT_BASE_URL"),
+            api_key=os.environ.get("OPENAI_COMPAT_API_KEY", "not-needed"),
+        )
     raise ValueError(f"unknown PROVIDER: {PROVIDER!r}")
