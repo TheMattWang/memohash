@@ -36,9 +36,13 @@ def make_backend(condition, item, counter, regime, knob):
 def _approx_total(condition, item, regime, knob) -> int:
     """Context size for a candidate knob value, using the offline estimator.
 
-    The knob only has to land *near* the budget; the value that gets plotted is
-    re-measured against the real tokenizer afterwards. Calibrating with the API would
-    cost ~10 extra network calls per config for no gain in the recorded x-axis.
+    The knob only has to land *near* the budget; a real-token correction pass
+    (`_correct_knob_to_real_budget`) fixes up the result afterwards. This offline
+    estimator is a flat chars/4 heuristic (`approximate_tokens`), which badly
+    undercounts entity-codename-dense text (confirmed live: `retrieval` and
+    `span_retrieval` landed 34-54% OVER budget with no correction, growing worse
+    with budget, while `organic`'s prose-heavy text stayed within a few percent) —
+    it's only good enough to bracket a starting point cheaply, not to trust as-is.
     """
     counter = TokenCounter(config.MODEL, allow_approximate=True)
     backend = make_backend(condition, item, counter, regime, knob)
@@ -46,13 +50,53 @@ def _approx_total(condition, item, regime, knob) -> int:
     return backend.stats()["total_tokens"]
 
 
-def calibrate_knob(condition, item, regime, budget, max_knob=20_000, warn=True) -> int:
+def _real_total(condition, item, regime, knob, counter_client) -> int:
+    """Context size for a candidate knob value, using the real tokenizer.
+
+    Cheap for openai_compat (vLLM's /tokenize endpoint — no generation call), and
+    real regardless of provider. Used only by the correction pass.
+    """
+    counter = TokenCounter(config.MODEL, client=counter_client)
+    backend = make_backend(condition, item, counter, regime, knob)
+    backend.build_context(system_prompt(item.attribute), item.query)
+    return backend.stats()["total_tokens"]
+
+
+def _correct_knob_to_real_budget(knob, budget, real_total_fn, tolerance=0.08, max_corrections=4):
+    """Nudge `knob` toward `budget` using real (not approximate) measurements.
+
+    `real_total_fn(knob) -> int` is injected so this bisection-adjacent correction
+    can be unit-tested against a synthetic bias, without a live tokenizer. Bounded
+    so a pathological case can't loop forever — returns the best knob/measurement
+    found even if tolerance was never reached, and lets the caller warn on that.
+    """
+    if knob <= 0:
+        return 0, 0
+    real = real_total_fn(knob)
+    for _ in range(max_corrections):
+        if abs(real - budget) <= tolerance * budget:
+            break
+        new_knob = max(1, round(knob * budget / real))
+        if new_knob == knob:
+            break
+        knob = new_knob
+        real = real_total_fn(knob)
+    return knob, real
+
+
+def calibrate_knob(condition, item, regime, budget, max_knob=20_000, warn=True,
+                    counter_client=None, tolerance=0.08, max_corrections=4) -> int:
     """Find the knob value whose context lands closest to `budget` tokens.
 
     Context size is monotone in the knob (more turns / more retrieved entries), so
     double to bracket, then bisect. Calibrating per condition is what keeps all three
     on a common x-range — sweeping turns and chunk sizes independently would leave
     them on disjoint ranges and make the curves incomparable.
+
+    The coarse search above trusts the offline approximate tokenizer, which is
+    biased for some conditions (see `_approx_total`). If `counter_client` is given,
+    `_correct_knob_to_real_budget` runs a bounded correction pass against the real
+    tokenizer afterwards — this is what actually keeps the x-axis honest.
     """
     lo = 0
     hi = 1
@@ -66,9 +110,17 @@ def calibrate_knob(condition, item, regime, budget, max_knob=20_000, warn=True) 
         else:
             hi = mid
 
+    achieved = _approx_total(condition, item, regime, lo)
+
+    if counter_client is not None and lo > 0:
+        lo, achieved = _correct_knob_to_real_budget(
+            lo, budget,
+            lambda k: _real_total(condition, item, regime, k, counter_client),
+            tolerance=tolerance, max_corrections=max_corrections,
+        )
+
     if warn:
-        achieved = _approx_total(condition, item, regime, lo)
-        if achieved < 0.9 * budget:
+        if achieved < (1 - tolerance) * budget:
             # Usually means a deduplicating condition ran out of distinct distractors.
             # Say so — a point silently sitting well below its requested budget would
             # quietly distort the x-axis rather than fail.
@@ -77,12 +129,18 @@ def calibrate_knob(condition, item, regime, budget, max_knob=20_000, warn=True) 
                 f"of the {budget} requested (knob={lo}, cap={max_knob}). Raise "
                 f"n_distractors in facts.make_item."
             )
+        elif achieved > (1 + tolerance) * budget:
+            print(
+                f"  WARNING: {condition}/{regime} overshot to ~{achieved} tokens of "
+                f"the {budget} requested (knob={lo}) — correction pass didn't "
+                "converge within tolerance."
+            )
     return lo
 
 
 def run_config(condition, regime, budget, seed, client, counter_client, m):
     item = facts.make_item(seed=seed, m=m)
-    knob = calibrate_knob(condition, item, regime, budget)
+    knob = calibrate_knob(condition, item, regime, budget, counter_client=counter_client)
     counter = TokenCounter(config.MODEL, client=counter_client)
     backend = make_backend(condition, item, counter, regime, knob)
     result = loop.run(backend, client=client)
@@ -97,7 +155,7 @@ def run_config(condition, regime, budget, seed, client, counter_client, m):
     return row
 
 
-def sweep(quick=False, out_dir=None, parallel=1):
+def sweep(quick=False, out_dir=None, parallel=1, resume_path=None):
     """Two-axis sweep: context budget x M (facts the query needs).
 
     Both axes are needed. Budget alone would leave density a monotone relabeling of
@@ -106,12 +164,54 @@ def sweep(quick=False, out_dir=None, parallel=1):
     `parallel` > 1 fires requests concurrently via a thread pool — safe to raise for
     a self-hosted server (vLLM batches concurrent requests well), best left at 1 for
     rate-limited hosted APIs where concurrency just trades one throttle for another.
+
+    `resume_path`, if given, is read for already-completed rows and then reused as
+    the output path (rather than a fresh timestamped file) — an unattended run on an
+    ephemeral VM that gets reclaimed mid-sweep restarts from job 1 otherwise, which
+    throws away every completed row instead of just the ones actually lost.
     """
     budgets = config.QUICK_BUDGETS if quick else config.BUDGETS
     m_values = config.QUICK_M_VALUES if quick else config.M_VALUES
     reps = config.QUICK_REPS if quick else config.REPS
     out_dir = out_dir or config.RESULTS_DIR
     os.makedirs(out_dir, exist_ok=True)
+
+    all_jobs = [
+        (condition, regime, budget, m, rep)
+        for condition in config.CONDITIONS
+        for regime in config.REGIMES
+        for budget in budgets
+        for m in m_values
+        for rep in range(reps)
+    ]
+    grand_total = len(all_jobs)
+
+    def _seed(budget, m, rep):
+        return 1_000_000 + 1000 * budget + 97 * m + 17 * rep
+
+    rows = []
+    if resume_path and os.path.exists(resume_path):
+        with open(resume_path) as fh:
+            rows = json.load(fh).get("rows", [])
+        done_keys = {
+            (r["condition"], r["regime"], r["budget"], r["m"], r.get("seed"))
+            for r in rows
+        }
+        jobs = [
+            job for job in all_jobs
+            if (job[0], job[1], job[2], job[3], _seed(job[2], job[3], job[4])) not in done_keys
+        ]
+        path = resume_path
+        print(f"resuming {path}: {len(rows)}/{grand_total} rows already done, "
+              f"{len(jobs)} remaining")
+    else:
+        # Path is fixed up front and checkpointed after every row, not just written
+        # once at the end. A 432-run sweep at parallel=1 can run for hours
+        # unattended — the tunnel/VM has already dropped mid-run more than once this
+        # session, and losing every completed row to one blip would waste all of it.
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(out_dir, f"sweep-{stamp}.json")
+        jobs = all_jobs
 
     if quick:
         print(f"QUICK MODE: {reps} rep(s), budgets {budgets}, M {m_values} — "
@@ -121,59 +221,53 @@ def sweep(quick=False, out_dir=None, parallel=1):
               "collapse from noise — treat these numbers as indicative only.")
 
     client = config.make_client()
-    jobs = [
-        (condition, regime, budget, m, rep)
-        for condition in config.CONDITIONS
-        for regime in config.REGIMES
-        for budget in budgets
-        for m in m_values
-        for rep in range(reps)
-    ]
-    total = len(jobs)
 
     def _run(condition, regime, budget, m, rep):
-        seed = 1_000_000 + 1000 * budget + 97 * m + 17 * rep
-        return run_config(condition, regime, budget, seed, client, client, m)
+        return run_config(condition, regime, budget, _seed(budget, m, rep), client, client, m)
 
     def _log(done, condition, regime, budget, m, row):
         flag = f" ERROR={row['error']}" if row.get("error") else ""
         print(
-            f"[{done}/{total}] {condition:<14} {regime:<6} "
+            f"[{done}/{grand_total}] {condition:<14} {regime:<6} "
             f"budget={budget:<6} M={m} tok={row.get('total_tokens')} "
             f"dens={row.get('density', 0):.4f} "
             f"recall={row.get('recall', 0):.2f} "
             f"act={row.get('actionability', 0):.2f}{flag}"
         )
 
-    rows = []
+    def _checkpoint(rows):
+        with open(path, "w") as fh:
+            json.dump({
+                "model": config.MODEL,
+                "m_values": m_values,
+                "budgets": budgets,
+                "reps": reps,
+                "total_jobs": grand_total,
+                "rows": rows,
+            }, fh, indent=2)
+
     if parallel > 1:
         import concurrent.futures
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
             futures = {pool.submit(_run, *job): job for job in jobs}
-            for done, fut in enumerate(concurrent.futures.as_completed(futures), 1):
+            for fut in concurrent.futures.as_completed(futures):
                 condition, regime, budget, m, _rep = futures[fut]
                 row = fut.result()
                 rows.append(row)
-                _log(done, condition, regime, budget, m, row)
+                _log(len(rows), condition, regime, budget, m, row)
+                _checkpoint(rows)
     else:
-        for done, job in enumerate(jobs, 1):
+        for job in jobs:
             row = _run(*job)
             rows.append(row)
-            _log(done, job[0], job[1], job[2], job[3], row)
+            _log(len(rows), job[0], job[1], job[2], job[3], row)
+            _checkpoint(rows)
             time.sleep(0.1)
 
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    path = os.path.join(out_dir, f"sweep-{stamp}.json")
-    with open(path, "w") as fh:
-        json.dump({
-            "model": config.MODEL,
-            "m_values": m_values,
-            "budgets": budgets,
-            "reps": reps,
-            "rows": rows,
-        }, fh, indent=2)
-    print(f"\nwrote {path}  ({len(rows)} rows)")
+    complete = len(rows) == grand_total
+    print(f"\n{'wrote' if complete else 'checkpointed (INCOMPLETE)'} {path}  "
+          f"({len(rows)}/{grand_total} rows)")
     return path, rows
 
 
@@ -503,6 +597,10 @@ def main():
                         help="concurrent requests. Safe to raise for a self-hosted "
                         "server (vLLM batches concurrent requests well) — leave at 1 "
                         "for rate-limited hosted APIs (Anthropic/Gemini).")
+    parser.add_argument("--resume", help="results JSON to pick up from — already-done "
+                        "rows are skipped and new rows append to the same file, so a "
+                        "sweep interrupted mid-run (VM reclaimed, etc.) doesn't restart "
+                        "from job 1")
     args = parser.parse_args()
 
     if args.load:
@@ -514,7 +612,7 @@ def main():
                   ".env.example to .env and add your key, or pass --load to analyse "
                   "an existing results file.")
             return 1
-        _path, rows = sweep(quick=args.quick, parallel=args.parallel)
+        _path, rows = sweep(quick=args.quick, parallel=args.parallel, resume_path=args.resume)
         if not rows:
             print("no rows produced")
             return 1

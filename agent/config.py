@@ -102,8 +102,11 @@ REGIMES = ["filler", "twin"]
 
 STORE_SIZE = 2_000
 
-RESULTS_DIR = "results"
-PLOTS_DIR = "plots"
+# Overridable so a run on a remote/ephemeral VM (e.g. the Colab CLI's session disk)
+# can point these at a mounted Google Drive path instead — VM-local disk disappears
+# when the session ends, Drive doesn't.
+RESULTS_DIR = os.environ.get("RESULTS_DIR", "results")
+PLOTS_DIR = os.environ.get("PLOTS_DIR", "plots")
 
 
 _API_KEY_ENV = {

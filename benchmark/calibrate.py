@@ -58,6 +58,25 @@ def main():
     budgets = config.BUDGETS
     by_budget = {b: [] for b in budgets}
     jobs = [(budget, rep) for budget in budgets for rep in range(args.reps)]
+    total = len(jobs)
+
+    # Path fixed up front and checkpointed after every row — same reasoning as
+    # runner.py::sweep(): an unattended run (headless VM, no one watching) can't
+    # afford to lose everything to one mid-run disconnect.
+    os.makedirs(config.RESULTS_DIR, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(config.RESULTS_DIR, f"calibrate-{stamp}.json")
+
+    def _checkpoint(verdict="in_progress", degradation=None):
+        all_rows = [row for rows in by_budget.values() for row in rows]
+        with open(path, "w") as fh:
+            json.dump({
+                "model": config.MODEL, "provider": config.PROVIDER, "regime": args.regime,
+                "reps": args.reps, "budgets": budgets, "min_degradation": MIN_DEGRADATION,
+                "total_jobs": total, "degradation": degradation, "verdict": verdict,
+                "rows": all_rows,
+            }, fh, indent=2)
+        return all_rows
 
     def _run(budget, rep):
         return budget, runner.run_config(
@@ -79,6 +98,7 @@ def main():
                 flag = f" ERROR={row['error']}" if row.get("error") else ""
                 print(f"  [{i}/{len(jobs)}] budget={budget:<6} "
                       f"tok={row.get('total_tokens')} recall={row.get('recall')}{flag}")
+                _checkpoint()
     else:
         for i, (budget, rep) in enumerate(jobs, 1):
             _, row = _run(budget, rep)
@@ -86,6 +106,7 @@ def main():
             flag = f" ERROR={row['error']}" if row.get("error") else ""
             print(f"  [{i}/{len(jobs)}] budget={budget:<6} "
                   f"tok={row.get('total_tokens')} recall={row.get('recall')}{flag}")
+            _checkpoint()
 
     print()
     for budget in budgets:
@@ -97,19 +118,9 @@ def main():
         print(f"  budget={budget:<6} tokens~{mean_tokens:>7.0f}  "
               f"recall={summary['mean']}{ci}  n={summary['n']}")
 
-    all_rows = [row for rows in by_budget.values() for row in rows]
-
     def _save(verdict: str, degradation=None):
-        os.makedirs(config.RESULTS_DIR, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        path = os.path.join(config.RESULTS_DIR, f"calibrate-{stamp}.json")
-        with open(path, "w") as fh:
-            json.dump({
-                "model": config.MODEL, "provider": config.PROVIDER, "regime": args.regime,
-                "reps": args.reps, "budgets": budgets, "min_degradation": MIN_DEGRADATION,
-                "degradation": degradation, "verdict": verdict, "rows": all_rows,
-            }, fh, indent=2)
-        print(f"\nwrote {path}  ({len(all_rows)} rows)")
+        rows = _checkpoint(verdict, degradation)
+        print(f"\nwrote {path}  ({len(rows)} rows)")
 
     first = metrics.summarize(
         [r for r in by_budget[budgets[0]] if r.get("error") is None], "recall")

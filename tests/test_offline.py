@@ -471,6 +471,34 @@ def _():
     assert "dedup helps" in cmp["verdict"], cmp
 
 
+@check("knob correction converges against a biased real-token measurer")
+def _():
+    from benchmark import runner
+
+    # Mirrors the real bug: real tokens ~1.5x the knob at this scale, the same
+    # order as retrieval's observed 34-54% overshoot with no correction.
+    def biased(knob):
+        return round(knob * 1.5)
+
+    knob, achieved = runner._correct_knob_to_real_budget(1000, 8000, biased)
+    assert abs(achieved - 8000) <= 0.08 * 8000, (knob, achieved)
+
+
+@check("knob correction is bounded and degrades gracefully when it can't converge")
+def _():
+    from benchmark import runner
+
+    calls = []
+
+    def erratic(knob):
+        calls.append(knob)
+        return knob * 2 if len(calls) % 2 else knob // 2
+
+    knob, achieved = runner._correct_knob_to_real_budget(1000, 8000, erratic, max_corrections=4)
+    assert len(calls) <= 5, calls  # 1 initial measurement + max_corrections
+    assert knob > 0 and achieved > 0, (knob, achieved)
+
+
 @check("plotting refuses rows carrying approximate token counts")
 def _():
     from benchmark import runner
